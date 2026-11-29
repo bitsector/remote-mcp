@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -9,7 +10,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from remote_mcp.config import Settings
+from remote_mcp.util import ToolCallLogger, setup_logging
 from remote_mcp.supabase import Filter, SupabaseClient
+
+logger = logging.getLogger(__name__)
 
 
 def create_server(
@@ -27,9 +31,17 @@ def create_server(
             timeout=15,
             transport=transport,  # tests inject a mock here
         ) as http:
+            logger.info("server starting: Supabase project %s", settings.supabase_project_ref)
+            # No "stopping" line here: on SIGTERM (Cloud Run) the process exits before
+            # this code resumes. uvicorn logs "Shutting down" / "Finished server process".
             yield {"db": SupabaseClient(http, settings.allowed_tables)}
 
-    mcp = FastMCP("remote-mcp", lifespan=lifespan, mask_error_details=True)
+    mcp = FastMCP(
+        "remote-mcp",
+        lifespan=lifespan,
+        mask_error_details=True,
+        middleware=[ToolCallLogger()],
+    )
     read_only = {"readOnlyHint": True}
 
     @mcp.tool(annotations=read_only)
@@ -67,6 +79,12 @@ def create_server(
 
 def main() -> None:
     settings = Settings()
+    setup_logging(settings.log_level, settings.log_timezone)
+    logger.info(
+        "config: host=%s port=%d tables=%d log_level=%s timezone=%s",
+        settings.host, settings.port, len(settings.allowed_tables),
+        settings.log_level, settings.log_timezone,
+    )
     create_server(settings).run(
         transport="http",
         host=settings.host,
@@ -74,6 +92,8 @@ def main() -> None:
         stateless_http=True,  # any instance can serve any request
         json_response=True,
         show_banner=False,
+        # Let uvicorn's access lines go through our formatter, with the timezone.
+        uvicorn_config={"log_config": None},
     )
 
 

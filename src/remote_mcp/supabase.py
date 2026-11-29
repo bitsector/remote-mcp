@@ -1,3 +1,5 @@
+import logging
+import time
 from typing import Any, Literal
 
 import httpx
@@ -7,6 +9,8 @@ from pydantic import BaseModel
 Operator = Literal["eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike"]
 # PostgREST query parameters, not filterable columns.
 RESERVED = {"select", "order", "limit", "offset", "and", "or", "not", "columns", "on_conflict"}
+
+logger = logging.getLogger(__name__)
 
 
 class Filter(BaseModel):
@@ -21,16 +25,24 @@ class SupabaseClient:
     def __init__(self, http: httpx.AsyncClient, allowed_tables: frozenset[str]):
         self._http = http
         self._allowed = allowed_tables
+        logger.info("Supabase client created: %d allowed tables", len(allowed_tables))
 
     @property
     def tables(self) -> list[str]:
         return sorted(self._allowed)
 
     async def _get(self, path: str, params: list[tuple[str, str]] | None = None) -> Any:
+        # Log the path only: the query string can hold filter values.
+        start = time.perf_counter()
         try:
             response = await self._http.get(path, params=params)
         except httpx.HTTPError as exc:
+            logger.error("Supabase GET %s failed: %s", path, type(exc).__name__)
             raise ToolError(f"Supabase unreachable ({type(exc).__name__})") from exc
+        logger.info(
+            "Supabase GET %s -> %d in %.0f ms",
+            path, response.status_code, (time.perf_counter() - start) * 1000,
+        )
         if response.is_error:
             # PostgREST explains errors in "message"; never echo request headers.
             try:
@@ -43,9 +55,11 @@ class SupabaseClient:
     def _check(self, table: str) -> None:
         # The secret key bypasses RLS, so this check is the access boundary.
         if table not in self._allowed:
+            logger.warning("rejected table not in allowlist: %s", table)
             raise ToolError(f"Table not allowed. Available: {self.tables}")
 
     async def describe(self, table: str) -> dict[str, Any]:
+        logger.info("describe: table=%s", table)
         self._check(table)
         schema = await self._get("/")
         definition = schema.get("definitions", {}).get(table)
@@ -70,6 +84,10 @@ class SupabaseClient:
         limit: int,
         offset: int,
     ) -> list[dict[str, Any]]:
+        logger.info(
+            "select: table=%s columns=%s filters=%d order_by=%s limit=%d offset=%d",
+            table, columns or "*", len(filters), order_by or "-", limit, offset,
+        )
         self._check(table)
         names = [*(columns or []), *(f.column for f in filters)]
         if order_by:

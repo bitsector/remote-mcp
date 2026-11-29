@@ -223,3 +223,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Terraform: state can hold resource details; tfvars holds project-specific values.
+# .terraform.lock.hcl is NOT ignored: commit it so everyone gets the same provider.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
