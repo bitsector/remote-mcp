@@ -6,8 +6,8 @@ allowlisted set of Supabase tables in the `erp` schema, over Streamable HTTP.
 Tools: `list_tables`, `describe_table`, `query_table`.
 
 > **Not production-ready.** The server has no authentication yet. Anyone with the URL can
-> read every allowed table, and the Supabase secret key bypasses Row Level Security. Turn
-> public access off when you are not testing (see [Turn it off and on](#turn-it-off-and-on)).
+> read every allowed table, and the Supabase secret key bypasses Row Level Security. Do not
+> expose it publicly.
 
 ## Configuration
 
@@ -60,94 +60,172 @@ in `z` and returns its own 404 for them. Use the `tools/list` call above instead
 
 ## Deploy to Cloud Run
 
-Infrastructure is managed with Terraform in [`infra/`](infra/): the Artifact Registry
-repository, the Secret Manager secret, the service account and the Cloud Run service.
-The container image is built and pushed with Docker; Terraform only points the service
-at a tag. Manage the service through Terraform only: changes made with `gcloud run`
-are overwritten by the next `terraform apply`.
+Everything below uses `gcloud` and Docker. It is meant to be replaced by Terraform later.
 
-### One-time setup on your machine
+Set these once per terminal. Every command below uses them.
 
 ```bash
-gcloud auth application-default login          # credentials Terraform uses
-gcloud auth configure-docker us-central1-docker.pkg.dev
-cp infra/terraform.tfvars.example infra/terraform.tfvars   # then fill in (git-ignored)
-terraform -chdir=infra init
+PROJECT=<gcp-project>
+REGION=us-central1
+SERVICE=remote-mcp
+REPO=$REGION-docker.pkg.dev/$PROJECT/remote-mcp
+SA=remote-mcp-run@$PROJECT.iam.gserviceaccount.com
 ```
 
-### Deploy or update
+### 1. One-time setup
+
+Run these once per project. Steps 1.3 and 1.4 read `.env` and never print the key.
+
+**1.1 Enable the APIs**
+
+```bash
+gcloud services enable run.googleapis.com artifactregistry.googleapis.com \
+  secretmanager.googleapis.com iam.googleapis.com --project $PROJECT
+```
+
+**1.2 Create the image registry (Artifact Registry) and let Docker push to it**
+
+```bash
+gcloud artifacts repositories create remote-mcp \
+  --repository-format=docker --location=$REGION --project $PROJECT \
+  --description="remote-mcp images"
+
+gcloud auth configure-docker $REGION-docker.pkg.dev
+```
+
+**1.3 Store the Supabase key in Secret Manager**
+
+```bash
+grep '^SUPABASE_SECRET_KEY=' .env | cut -d= -f2- | tr -d '"\n' | \
+  gcloud secrets create supabase-secret-key --replication-policy=automatic \
+  --project $PROJECT --data-file=-
+```
+
+**1.4 Create the identity the service runs as, allowed to read only that secret**
+
+```bash
+gcloud iam service-accounts create remote-mcp-run \
+  --display-name="remote-mcp Cloud Run" --project $PROJECT
+
+gcloud secrets add-iam-policy-binding supabase-secret-key --project $PROJECT \
+  --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor
+```
+
+If the binding fails with "service account does not exist", wait a few seconds and retry.
+
+### 2. Build, push and deploy
 
 Commit first: the image tag is the commit hash.
 
 ```bash
-REPO=$(terraform -chdir=infra output -raw image_repository 2>/dev/null) \
-  || REPO=us-central1-docker.pkg.dev/<gcp-project>/remote-mcp/remote-mcp   # before the first apply
-TAG=$(git rev-parse --short HEAD)
+IMG=$REPO/remote-mcp:$(git rev-parse --short HEAD)
 
-docker build --platform linux/amd64 -t $REPO:$TAG .     # 1. build
-docker push $REPO:$TAG                                  # 2. push
-terraform -chdir=infra apply -var image_tag=$TAG        # 3. new revision
+docker build --platform linux/amd64 -t $IMG .     # 1. build
+docker push $IMG                                  # 2. push
 ```
 
-**Step 3 is always needed.** Cloud Run does not watch the registry: each revision is pinned
-to the image it was deployed with, so pushing an image changes nothing until you apply.
+**First deploy.** The plain config goes in a temporary file, not in git. Fill in your values:
 
 ```bash
-terraform -chdir=infra output mcp_url     # the endpoint for clients
+CONFIG=$(mktemp)
+cat > $CONFIG <<'EOF'
+SUPABASE_PROJECT_REF: "<20-letter-ref>"
+ALLOWED_TABLES: "customers,orders,ainvoices,cinvoices,tinvoices,logpart,tinvoices_latest,sync_log"
+EOF
+
+gcloud run deploy $SERVICE --image $IMG --region $REGION --project $PROJECT \
+  --service-account $SA \
+  --set-secrets SUPABASE_SECRET_KEY=supabase-secret-key:latest \
+  --env-vars-file $CONFIG \
+  --no-allow-unauthenticated --ingress all \
+  --min-instances 0 --max-instances 1 --cpu 1 --memory 512Mi --port 8080
+
+rm $CONFIG
 ```
 
-### Start from nothing (new project)
+The service starts **private**: every call gets `403` until you open it (see
+[Turn it off and on](#turn-it-off-and-on)). The first deploy takes a minute or two.
 
-Delete `infra/imports.tf` (it adopts resources that were first created by hand), then
-create the registry and the secret before the service, because the service needs an image
-and a secret value to start:
+**Later deploys.** Only the image changes, so the other settings are kept:
 
 ```bash
-terraform -chdir=infra apply -var image_tag=none \
-  -target=google_artifact_registry_repository.images \
-  -target=google_secret_manager_secret.supabase_key
-
-grep '^SUPABASE_SECRET_KEY=' .env | cut -d= -f2- | tr -d '"\n' | \
-  gcloud secrets versions add supabase-secret-key --data-file=-
-
-# then build, push and apply as in "Deploy or update"
+gcloud run deploy $SERVICE --image $IMG --region $REGION --project $PROJECT
 ```
 
-### Change config
+**This step is always needed.** Cloud Run does not watch the registry: each revision is
+pinned to the image it was deployed with, so pushing an image changes nothing until you
+deploy it.
 
-Edit `infra/terraform.tfvars` (`allowed_tables`, `log_timezone`, `max_instances`) and run
-`terraform -chdir=infra apply -var image_tag=<current tag>`. No build needed.
+Get the endpoint for clients, and check what is running:
+
+```bash
+gcloud run services describe $SERVICE --region $REGION --project $PROJECT \
+  --format='value(status.url,status.latestReadyRevisionName)'
+# MCP endpoint = <that url>/mcp
+```
+
+Roll back by deploying an earlier tag (`gcloud artifacts docker tags list $REPO/remote-mcp`
+lists them) or by moving traffic:
+
+```bash
+gcloud run services update-traffic $SERVICE --to-revisions=<REVISION>=100 \
+  --region $REGION --project $PROJECT
+```
+
+### Change config without a new image
+
+Each of these creates a new revision by itself. No build or push is needed.
+
+```bash
+# ALLOWED_TABLES contains commas, so use a different delimiter (^@^)
+gcloud run services update $SERVICE --region $REGION --project $PROJECT \
+  --update-env-vars '^@^ALLOWED_TABLES=customers,orders'
+
+gcloud run services update $SERVICE --region $REGION --project $PROJECT \
+  --update-env-vars LOG_TIMEZONE=Asia/Manila
+```
 
 ### Rotate the Supabase key
 
-The key is never stored in Terraform state: add the new value with gcloud, then roll it
-out by pinning the new version number.
-
 ```bash
 grep '^SUPABASE_SECRET_KEY=' .env | cut -d= -f2- | tr -d '"\n' | \
-  gcloud secrets versions add supabase-secret-key --data-file=-     # prints the version
+  gcloud secrets versions add supabase-secret-key --project $PROJECT --data-file=-
 
-terraform -chdir=infra apply -var image_tag=<current tag> -var secret_version=<new version>
+# Instances read the secret when they start: force a new revision so they restart.
+gcloud run services update $SERVICE --region $REGION --project $PROJECT \
+  --update-labels rotated=$(date +%s)
 ```
 
 ## Turn it off and on
 
-The service scales to zero when idle, so it costs nothing while unused. Its URL is reachable
-only by hostname, not by scanning an IP, but anyone who has the URL can wake it.
+The service scales to zero when idle, so it costs nothing while unused. Its URL is
+reachable only by hostname, not by scanning an IP, but anyone who has the URL can wake it
+while it is open.
 
 ```bash
-# off: calls get 403 at Google's front end; no instance starts; nothing is deleted
-terraform -chdir=infra apply -var image_tag=<current tag> -var public=false
+# on: anyone with the URL can call it (the server has no authentication yet)
+gcloud run services add-iam-policy-binding $SERVICE --region $REGION --project $PROJECT \
+  --member=allUsers --role=roles/run.invoker
 
-# on
-terraform -chdir=infra apply -var image_tag=<current tag> -var public=true
+# off: calls get 403 at Google's front end, no instance starts, nothing is deleted
+gcloud run services remove-iam-policy-binding $SERVICE --region $REGION --project $PROJECT \
+  --member=allUsers --role=roles/run.invoker
 
-# delete only the service (registry, images, secret and account stay)
-terraform -chdir=infra destroy -var image_tag=none -target=google_cloud_run_v2_service.mcp
+# delete the service only (registry, images, secret and service account stay)
+gcloud run services delete $SERVICE --region $REGION --project $PROJECT
 ```
 
-A plain `terraform destroy` removes everything it manages, **including the secret and all
-images**.
+### Remove everything
+
+Deletes the service, all images, the secret and its key, and the service account. To use
+the server again you have to start from step 1.
+
+```bash
+gcloud run services delete $SERVICE --region $REGION --project $PROJECT
+gcloud artifacts repositories delete remote-mcp --location $REGION --project $PROJECT
+gcloud secrets delete supabase-secret-key --project $PROJECT
+gcloud iam service-accounts delete $SA --project $PROJECT
+```
 
 ## Logs
 
